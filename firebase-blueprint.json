@@ -1,0 +1,241 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User workspace preferences and display settings without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the workspace header.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "defaultRegion": {
+          "type": "string",
+          "description": "Default regional focus for official emergency resource links.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "showDemoData": {
+          "type": "boolean",
+          "description": "Whether labelled demo incidents appear alongside saved records."
+        },
+        "highlightUncertainties": {
+          "type": "boolean",
+          "description": "Whether unverified details and missing information are expanded by default."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "defaultRegion",
+        "showDemoData",
+        "highlightUncertainties",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Incident": {
+      "title": "Incident",
+      "description": "Structured emergency incident record produced from smart reporting and Gemini analysis.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Client-assigned incident identifier.",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who created the incident.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Concise incident headline.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "description": "Raw submitted emergency description.",
+          "minLength": 5,
+          "maxLength": 5000
+        },
+        "category": {
+          "type": "string",
+          "description": "Incident domain category.",
+          "enum": [
+            "Natural Disaster",
+            "Infrastructure",
+            "Fire & Hazmat",
+            "Medical",
+            "Utility Outage",
+            "Traffic & Transit",
+            "Security & Public Safety",
+            "Other"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "description": "Triage priority classification.",
+          "enum": ["Critical", "High", "Medium", "Low"]
+        },
+        "priorityExplanation": {
+          "type": "string",
+          "description": "Transparent explanation justifying the assigned priority.",
+          "minLength": 5,
+          "maxLength": 1200
+        },
+        "status": {
+          "type": "string",
+          "description": "Current operational review status.",
+          "enum": ["Under Review", "Action Planned", "Monitoring", "Resolved"]
+        },
+        "locationText": {
+          "type": "string",
+          "description": "Human-readable location description.",
+          "minLength": 2,
+          "maxLength": 300
+        },
+        "hasCoordinates": {
+          "type": "boolean",
+          "description": "True only when explicit numeric coordinates were supplied."
+        },
+        "latitude": {
+          "type": "number",
+          "description": "Optional WGS84 latitude when supplied."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "Optional WGS84 longitude when supplied."
+        },
+        "incidentType": {
+          "type": "string",
+          "description": "Structured incident type extracted by analysis.",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "summary": {
+          "type": "string",
+          "description": "Structured factual summary of reported conditions.",
+          "minLength": 5,
+          "maxLength": 2000
+        },
+        "potentialHazards": {
+          "type": "array",
+          "description": "Identified potential hazards from submitted evidence."
+        },
+        "availableEvidence": {
+          "type": "array",
+          "description": "Concrete facts and media cues present in the submission."
+        },
+        "missingInformation": {
+          "type": "array",
+          "description": "Critical gaps not provided in the submission."
+        },
+        "uncertainties": {
+          "type": "array",
+          "description": "Unverified or ambiguous claims requiring confirmation."
+        },
+        "recommendedActions": {
+          "type": "array",
+          "description": "Practical safety recommendations and next steps."
+        },
+        "officialResources": {
+          "type": "array",
+          "description": "Relevant official emergency guidance resources."
+        },
+        "coordinatorNotes": {
+          "type": "string",
+          "description": "Optional notes added by the incident reviewer.",
+          "maxLength": 3000
+        },
+        "audioTranscript": {
+          "type": "string",
+          "description": "Optional audio transcription from uploaded recording.",
+          "maxLength": 4000
+        },
+        "hasImageAttachment": {
+          "type": "boolean",
+          "description": "Indicates whether image evidence was included in the report."
+        },
+        "isDemo": {
+          "type": "boolean",
+          "description": "Always false for user-persisted incidents."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of record creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last record update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "description",
+        "category",
+        "priority",
+        "priorityExplanation",
+        "status",
+        "locationText",
+        "hasCoordinates",
+        "incidentType",
+        "summary",
+        "potentialHazards",
+        "availableEvidence",
+        "missingInformation",
+        "uncertainties",
+        "recommendedActions",
+        "officialResources",
+        "coordinatorNotes",
+        "hasImageAttachment",
+        "isDemo",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserSettings"
+      },
+      "description": "User workspace preferences keyed by Firebase Auth UID."
+    },
+    "/incidents/{incidentId}": {
+      "schema": {
+        "$ref": "#/entities/Incident"
+      },
+      "description": "Emergency incident reports owned by an authenticated user."
+    }
+  }
+}

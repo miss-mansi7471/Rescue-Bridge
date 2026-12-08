@@ -1,0 +1,229 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Security Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && isEmailVerified()
+        && (
+          ('email' in request.auth.token && request.auth.token.email == 'missmansi7471@gmail.com') ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    // --- UserSettings Validation ---
+    function isValidUserSettings(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'defaultRegion', 'showDemoData',
+          'highlightUncertainties', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'defaultRegion', 'showDemoData',
+          'highlightUncertainties', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == uid
+        && isValidString(data.displayName, 1, 100)
+        && isValidString(data.defaultRegion, 1, 80)
+        && data.showDemoData is bool
+        && data.highlightUncertainties is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Incident Validation ---
+    function isValidCategory(cat) {
+      return cat in [
+        'Natural Disaster',
+        'Infrastructure',
+        'Fire & Hazmat',
+        'Medical',
+        'Utility Outage',
+        'Traffic & Transit',
+        'Security & Public Safety',
+        'Other'
+      ];
+    }
+
+    function isValidPriority(p) {
+      return p in ['Critical', 'High', 'Medium', 'Low'];
+    }
+
+    function isValidStatus(s) {
+      return s in ['Under Review', 'Action Planned', 'Monitoring', 'Resolved'];
+    }
+
+    function isValidCoordinates(data) {
+      return (data.hasCoordinates == false && !('latitude' in data) && !('longitude' in data))
+        || (
+          data.hasCoordinates == true
+          && 'latitude' in data
+          && 'longitude' in data
+          && data.latitude is number
+          && data.latitude >= -90
+          && data.latitude <= 90
+          && data.longitude is number
+          && data.longitude >= -180
+          && data.longitude <= 180
+        );
+    }
+
+    function isValidIncident(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'description', 'category',
+          'priority', 'priorityExplanation', 'status', 'locationText',
+          'hasCoordinates', 'incidentType', 'summary', 'potentialHazards',
+          'availableEvidence', 'missingInformation', 'uncertainties',
+          'recommendedActions', 'officialResources', 'coordinatorNotes',
+          'hasImageAttachment', 'isDemo', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'description', 'category',
+          'priority', 'priorityExplanation', 'status', 'locationText',
+          'hasCoordinates', 'latitude', 'longitude', 'incidentType',
+          'summary', 'potentialHazards', 'availableEvidence',
+          'missingInformation', 'uncertainties', 'recommendedActions',
+          'officialResources', 'coordinatorNotes', 'audioTranscript',
+          'hasImageAttachment', 'isDemo', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id.size() >= 3
+        && data.id.size() <= 64
+        && isValidId(data.ownerId)
+        && isValidString(data.title, 3, 160)
+        && isValidString(data.description, 5, 5000)
+        && isValidCategory(data.category)
+        && isValidPriority(data.priority)
+        && isValidString(data.priorityExplanation, 5, 1200)
+        && isValidStatus(data.status)
+        && isValidString(data.locationText, 2, 300)
+        && data.hasCoordinates is bool
+        && isValidCoordinates(data)
+        && isValidString(data.incidentType, 2, 140)
+        && isValidString(data.summary, 5, 2000)
+        && isValidStringList(data.potentialHazards, 12)
+        && isValidStringList(data.availableEvidence, 12)
+        && isValidStringList(data.missingInformation, 12)
+        && isValidStringList(data.uncertainties, 12)
+        && isValidStringList(data.recommendedActions, 15)
+        && isValidStringList(data.officialResources, 10)
+        && isValidString(data.coordinatorNotes, 0, 3000)
+        && (!('audioTranscript' in data) || isValidString(data.audioTranscript, 0, 4000))
+        && data.hasImageAttachment is bool
+        && data.isDemo == false
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /users/{userId} ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserSettings(incoming(), userId)
+        && (isOwner(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'defaultRegion', 'showDemoData', 'highlightUncertainties', 'updatedAt'
+        ]);
+      allow delete: if isEmailVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // --- Collection: /incidents/{incidentId} ---
+    match /incidents/{incidentId} {
+      allow get: if isSignedIn()
+        && isValidId(incidentId)
+        && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn()
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isEmailVerified()
+        && isValidId(incidentId)
+        && isValidIncident(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().id == incidentId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isEmailVerified()
+        && isValidId(incidentId)
+        && isValidIncident(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().status != 'Resolved' &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'priority', 'priorityExplanation', 'coordinatorNotes', 'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'title', 'description', 'category', 'locationText', 'hasCoordinates',
+                'latitude', 'longitude', 'coordinatorNotes', 'status', 'priority',
+                'priorityExplanation', 'updatedAt'
+              ])
+            )
+          )
+        );
+
+      allow delete: if isEmailVerified()
+        && isValidId(incidentId)
+        && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

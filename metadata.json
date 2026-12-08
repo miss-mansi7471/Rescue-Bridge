@@ -1,0 +1,6 @@
+{
+  "name": "RescueBridge",
+  "description": "From Chaos to Action. Gemini-powered emergency intelligence assistant converting unstructured incident reports into structured analysis, priority triage, and actionable safety guidance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
