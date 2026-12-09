@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import {
   AlertOctagon,
   Clock,
@@ -19,7 +20,10 @@ export function ActionPlannerPanel({
   recommendedActions,
   officialResources,
 }: ActionPlannerPanelProps) {
-  const { immediate, followUp } = splitRecommendedActions(recommendedActions);
+  const { immediate, followUp } = useMemo(
+    () => splitRecommendedActions(recommendedActions),
+    [recommendedActions]
+  );
 
   return (
     <div className="space-y-4">

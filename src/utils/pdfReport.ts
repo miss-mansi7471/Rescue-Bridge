@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import type { IncidentRecord } from '../types/incident';
+import { formatFullDate, isValidCoordinatePair } from './incidentLogic';
 
 export function downloadIncidentPdf(incident: IncidentRecord): void {
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
@@ -94,14 +95,12 @@ export function downloadIncidentPdf(incident: IncidentRecord): void {
   y += 6;
 
   const coordText =
-    incident.hasCoordinates &&
-    incident.latitude !== undefined &&
-    incident.longitude !== undefined
-      ? `${incident.latitude.toFixed(5)}, ${incident.longitude.toFixed(5)}`
+    incident.hasCoordinates && isValidCoordinatePair(incident.latitude, incident.longitude)
+      ? `${(incident.latitude as number).toFixed(5)}, ${(incident.longitude as number).toFixed(5)}`
       : 'Coordinates not supplied';
 
   addParagraph(
-    `Priority: ${incident.priority}  |  Status: ${incident.status}  |  Category: ${incident.category}\nType: ${incident.incidentType}  |  Location: ${incident.locationText}\nCoordinates: ${coordText}  |  Last Updated: ${new Date(incident.updatedAt).toLocaleString()}`,
+    `Priority: ${incident.priority}  |  Status: ${incident.status}  |  Category: ${incident.category}\nType: ${incident.incidentType}  |  Location: ${incident.locationText}\nCoordinates: ${coordText}  |  Last Updated: ${formatFullDate(incident.updatedAt)}`,
     9.5,
     [71, 85, 105]
   );

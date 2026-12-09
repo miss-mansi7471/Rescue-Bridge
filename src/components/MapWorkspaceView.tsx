@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { FileText, MapPinOff, Navigation } from 'lucide-react';
 import type { IncidentPriority, IncidentRecord } from '../types/incident';
-import { getMapVisibleIncidents, INCIDENT_PRIORITIES } from '../utils/incidentLogic';
+import { INCIDENT_PRIORITIES, partitionMapIncidents } from '../utils/incidentLogic';
 import { IncidentMap } from './IncidentMap';
 import { PriorityBadge, StatusIndicator } from './PriorityTag';
 
@@ -37,13 +37,9 @@ export function MapWorkspaceView({
     [incidents, priorityFilter, sourceFilter]
   );
 
-  const mappedIncidents = useMemo(
-    () => getMapVisibleIncidents(filteredIncidents),
+  const { mapped: mappedIncidents, unmapped: unmappedIncidents } = useMemo(
+    () => partitionMapIncidents(filteredIncidents),
     [filteredIncidents]
-  );
-  const unmappedIncidents = useMemo(
-    () => filteredIncidents.filter((inc) => !mappedIncidents.some((m) => m.id === inc.id)),
-    [filteredIncidents, mappedIncidents]
   );
 
   const [focusedId, setFocusedId] = useState<string | null>(mappedIncidents[0]?.id ?? null);

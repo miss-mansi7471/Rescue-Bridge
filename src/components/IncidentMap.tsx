@@ -36,10 +36,17 @@ export function IncidentMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
+  const onSelectRef = useRef(onSelectIncident);
+  onSelectRef.current = onSelectIncident;
+  const lastBoundsKeyRef = useRef<string>('');
   const [tileWarning, setTileWarning] = useState(false);
 
   const mappableIncidents = useMemo(() => getMapVisibleIncidents(incidents), [incidents]);
   const excludedCount = incidents.length - mappableIncidents.length;
+  const boundsKey = useMemo(
+    () => mappableIncidents.map((i) => `${i.id}:${i.latitude}:${i.longitude}`).join('|'),
+    [mappableIncidents]
+  );
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -74,6 +81,7 @@ export function IncidentMap({
       map.remove();
       mapRef.current = null;
       markersLayerRef.current = null;
+      lastBoundsKeyRef.current = '';
     };
   }, []);
 
@@ -85,6 +93,7 @@ export function IncidentMap({
     layerGroup.clearLayers();
 
     if (mappableIncidents.length === 0) {
+      lastBoundsKeyRef.current = '';
       return;
     }
 
@@ -132,25 +141,26 @@ export function IncidentMap({
       marker.bindPopup(popupHtml);
 
       marker.on('click', () => {
-        if (onSelectIncident) {
-          onSelectIncident(inc);
-        }
+        onSelectRef.current?.(inc);
       });
 
       marker.addTo(layerGroup);
       bounds.push([inc.latitude, inc.longitude]);
     }
 
-    if (bounds.length === 1) {
-      map.setView(bounds[0], 14, { animate: false });
-    } else if (bounds.length > 1) {
-      map.fitBounds(L.latLngBounds(bounds), {
-        padding: [36, 36],
-        maxZoom: 14,
-        animate: false,
-      });
+    if (lastBoundsKeyRef.current !== boundsKey) {
+      lastBoundsKeyRef.current = boundsKey;
+      if (bounds.length === 1) {
+        map.setView(bounds[0], 14, { animate: false });
+      } else if (bounds.length > 1) {
+        map.fitBounds(L.latLngBounds(bounds), {
+          padding: [36, 36],
+          maxZoom: 14,
+          animate: false,
+        });
+      }
     }
-  }, [mappableIncidents, selectedIncidentId, onSelectIncident]);
+  }, [mappableIncidents, boundsKey, selectedIncidentId]);
 
   return (
     <div className="space-y-2.5">

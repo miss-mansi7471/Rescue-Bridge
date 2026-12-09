@@ -1,7 +1,11 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
+  inMemoryPersistence,
+  setPersistence,
   signInWithPopup,
   signOut,
   type User,
@@ -25,14 +29,43 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { IncidentRecord, UserPreferences } from '../types/incident';
-import { sanitizeFirestorePayload } from '../utils/incidentLogic';
+import { formatFirebaseAuthError, isFirebaseAuthConfigValid } from '../utils/authErrors';
+import {
+  normalizeFirestoreIncidentDoc,
+  parseTimestampMs,
+  sanitizeFirestorePayload,
+  sanitizeFirestoreUpdatePayload,
+  sanitizeUserPreferencesInput,
+  type EditableIncidentFields,
+} from '../utils/incidentLogic';
 
-const app = initializeApp(firebaseConfig);
+export const firebaseConfigReady = isFirebaseAuthConfigValid(firebaseConfig);
+if (!firebaseConfigReady) {
+  console.error('Firebase client configuration is incomplete or contains placeholder values.');
+}
+
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('profile');
+googleProvider.addScope('email');
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Ensure auth session persistence is explicitly configured before login
+export const authPersistenceReady: Promise<void> = (async () => {
+  try {
+    await setPersistence(auth, browserLocalPersistence);
+  } catch (localErr) {
+    console.warn('Local auth persistence unavailable, falling back to session persistence:', localErr);
+    try {
+      await setPersistence(auth, browserSessionPersistence);
+    } catch {
+      await setPersistence(auth, inMemoryPersistence).catch(() => undefined);
+    }
+  }
+})();
 
 export enum OperationType {
   CREATE = 'create',
@@ -97,20 +130,66 @@ async function testConnection() {
 }
 void testConnection();
 
+let pendingSignIn: Promise<User> | null = null;
+
 export async function signInWithGooglePopup(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  if (!firebaseConfigReady) {
+    throw new Error(
+      'Firebase configuration is incomplete. Verify firebase-applet-config.json before signing in.'
+    );
+  }
+
+  if (pendingSignIn) {
+    return pendingSignIn;
+  }
+
+  pendingSignIn = (async () => {
+    try {
+      await authPersistenceReady;
+      const result = await signInWithPopup(auth, googleProvider);
+      return result.user;
+    } catch (err) {
+      const friendlyMessage = formatFirebaseAuthError(err);
+      const wrapped = new Error(friendlyMessage);
+      if (err && typeof err === 'object' && 'code' in err) {
+        (wrapped as Error & { code?: unknown }).code = (err as { code?: unknown }).code;
+      }
+      throw wrapped;
+    } finally {
+      pendingSignIn = null;
+    }
+  })();
+
+  return pendingSignIn;
 }
 
 export async function signOutUser(): Promise<void> {
-  await signOut(auth);
+  try {
+    await signOut(auth);
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
 }
 
 function timestampToIso(val: unknown): string {
   if (val instanceof Timestamp) {
     return val.toDate().toISOString();
   }
-  if (typeof val === 'string') return val;
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toDate' in val &&
+    typeof (val as { toDate: unknown }).toDate === 'function'
+  ) {
+    const dt = (val as { toDate: () => Date }).toDate();
+    if (dt instanceof Date && Number.isFinite(dt.getTime())) {
+      return dt.toISOString();
+    }
+  }
+  const ms = parseTimestampMs(val);
+  if (Number.isFinite(ms)) {
+    return new Date(ms).toISOString();
+  }
   return new Date().toISOString();
 }
 
@@ -125,37 +204,14 @@ export function subscribeUserIncidents(
   return onSnapshot(
     q,
     (snapshot) => {
-      const records: IncidentRecord[] = snapshot.docs.map((docSnap) => {
-        const d = docSnap.data();
-        return {
-          id: String(d.id ?? docSnap.id),
-          ownerId: String(d.ownerId ?? uid),
-          title: String(d.title ?? 'Untitled Incident'),
-          description: String(d.description ?? ''),
-          category: d.category,
-          priority: d.priority,
-          priorityExplanation: String(d.priorityExplanation ?? ''),
-          status: d.status,
-          locationText: String(d.locationText ?? ''),
-          hasCoordinates: Boolean(d.hasCoordinates),
-          ...(typeof d.latitude === 'number' ? { latitude: d.latitude } : {}),
-          ...(typeof d.longitude === 'number' ? { longitude: d.longitude } : {}),
-          incidentType: String(d.incidentType ?? ''),
-          summary: String(d.summary ?? ''),
-          potentialHazards: Array.isArray(d.potentialHazards) ? d.potentialHazards : [],
-          availableEvidence: Array.isArray(d.availableEvidence) ? d.availableEvidence : [],
-          missingInformation: Array.isArray(d.missingInformation) ? d.missingInformation : [],
-          uncertainties: Array.isArray(d.uncertainties) ? d.uncertainties : [],
-          recommendedActions: Array.isArray(d.recommendedActions) ? d.recommendedActions : [],
-          officialResources: Array.isArray(d.officialResources) ? d.officialResources : [],
-          coordinatorNotes: String(d.coordinatorNotes ?? ''),
-          ...(typeof d.audioTranscript === 'string' ? { audioTranscript: d.audioTranscript } : {}),
-          hasImageAttachment: Boolean(d.hasImageAttachment),
-          isDemo: false,
-          createdAt: timestampToIso(d.createdAt),
-          updatedAt: timestampToIso(d.updatedAt),
-        };
-      });
+      const records: IncidentRecord[] = snapshot.docs.map((docSnap) =>
+        normalizeFirestoreIncidentDoc(
+          docSnap.id,
+          docSnap.data() as Record<string, unknown>,
+          uid,
+          timestampToIso
+        )
+      );
       onData(records);
     },
     (error) => {
@@ -187,33 +243,15 @@ export async function createFirestoreIncident(
 
 export async function updateFirestoreIncident(
   incidentId: string,
-  updates: Partial<
-    Pick<
-      IncidentRecord,
-      | 'title'
-      | 'description'
-      | 'category'
-      | 'locationText'
-      | 'hasCoordinates'
-      | 'latitude'
-      | 'longitude'
-      | 'coordinatorNotes'
-      | 'status'
-      | 'priority'
-      | 'priorityExplanation'
-    >
-  >
+  updates: EditableIncidentFields
 ): Promise<void> {
   const path = `incidents/${incidentId}`;
   try {
+    const sanitized = sanitizeFirestoreUpdatePayload(incidentId, updates);
     const cleanUpdates: Record<string, unknown> = {
+      ...sanitized,
       updatedAt: serverTimestamp(),
     };
-    for (const [key, val] of Object.entries(updates)) {
-      if (val !== undefined) {
-        cleanUpdates[key] = val;
-      }
-    }
     if (updates.hasCoordinates === false) {
       cleanUpdates.latitude = deleteField();
       cleanUpdates.longitude = deleteField();
@@ -254,12 +292,12 @@ export async function loadOrCreateUserPreferences(
       };
     }
 
-    const initial: UserPreferences = {
-      displayName: (user.displayName || defaults.displayName).slice(0, 100),
+    const initial = sanitizeUserPreferencesInput({
+      displayName: user.displayName || defaults.displayName,
       defaultRegion: defaults.defaultRegion,
       showDemoData: defaults.showDemoData,
       highlightUncertainties: defaults.highlightUncertainties,
-    };
+    });
 
     await setDoc(ref, {
       uid: user.uid,
@@ -280,13 +318,22 @@ export async function saveUserPreferences(
 ): Promise<void> {
   const path = `users/${uid}`;
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      displayName: prefs.displayName.slice(0, 100) || 'Coordinator',
-      defaultRegion: prefs.defaultRegion.slice(0, 80) || 'United States',
-      showDemoData: Boolean(prefs.showDemoData),
-      highlightUncertainties: Boolean(prefs.highlightUncertainties),
-      updatedAt: serverTimestamp(),
-    });
+    const sanitized = sanitizeUserPreferencesInput(prefs);
+    const ref = doc(db, 'users', uid);
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        uid,
+        ...sanitized,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

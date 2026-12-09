@@ -4,7 +4,19 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentResponse } from '@google/genai';
-import { parseAndNormalizeGeminiAnalysis } from './src/utils/incidentLogic.ts';
+import {
+  isValidCoordinatePair,
+  isValidIncidentCategory,
+  parseAndNormalizeGeminiAnalysis,
+} from './src/utils/incidentLogic.ts';
+import {
+  extractGeminiErrorSummary,
+  isRetryableModelFailure,
+  mapGeminiErrorToHttpResponse,
+  sanitizeLogMessage,
+  shouldFailoverToSecondaryModel,
+  shouldRetryWithoutSchemaOnPrimary400,
+} from './src/utils/geminiErrors.ts';
 
 dotenv.config();
 
@@ -35,20 +47,9 @@ const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/aac',
 ]);
 
-const VALID_CATEGORIES = new Set([
-  'Natural Disaster',
-  'Infrastructure',
-  'Fire & Hazmat',
-  'Medical',
-  'Utility Outage',
-  'Traffic & Transit',
-  'Security & Public Safety',
-  'Other',
-]);
-
 function getConfiguredApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') {
+  if (!key || key === 'MY_GEMINI_API_KEY' || key === 'YOUR_GEMINI_API_KEY') {
     return null;
   }
   return key;
@@ -58,53 +59,12 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 22_000,
+      timeout: 30_000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
-}
-
-function sanitizeLogMessage(raw: string): string {
-  return raw
-    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
-    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
-    .slice(0, 400);
-}
-
-function extractGeminiErrorSummary(err: unknown): {
-  status?: number;
-  name: string;
-  message: string;
-} {
-  const name = err instanceof Error ? err.name : 'UnknownError';
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  let cleanMessage = rawMessage;
-  let status =
-    typeof (err as { status?: unknown })?.status === 'number'
-      ? ((err as { status: number }).status)
-      : undefined;
-
-  try {
-    const maybeJson = JSON.parse(rawMessage) as {
-      error?: { code?: number; message?: string; status?: string };
-    };
-    if (maybeJson?.error?.message) {
-      cleanMessage = maybeJson.error.message;
-    }
-    if (!status && typeof maybeJson?.error?.code === 'number') {
-      status = maybeJson.error.code;
-    }
-  } catch {
-    // Keep rawMessage
-  }
-
-  return {
-    ...(status ? { status } : {}),
-    name,
-    message: sanitizeLogMessage(cleanMessage),
-  };
 }
 
 function extractTextFromGenerateContentResponse(response: GenerateContentResponse): string {
@@ -128,38 +88,6 @@ function extractTextFromGenerateContentResponse(response: GenerateContentRespons
   }
 
   return '';
-}
-
-function isRetryableModelFailure(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  const status = typeof (err as { status?: unknown })?.status === 'number'
-    ? (err as { status: number }).status
-    : undefined;
-  return (
-    status === 503 ||
-    status === 429 ||
-    status === 500 ||
-    msg.includes('503') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('high demand') ||
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED')
-  );
-}
-
-function shouldFailoverToSecondaryModel(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  const status = typeof (err as { status?: unknown })?.status === 'number'
-    ? (err as { status: number }).status
-    : undefined;
-  return (
-    isRetryableModelFailure(err) ||
-    status === 404 ||
-    msg.includes('NOT_FOUND') ||
-    (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
-    msg.toLowerCase().includes('timeout') ||
-    msg.toLowerCase().includes('aborted')
-  );
 }
 
 const ANALYSIS_RESPONSE_SCHEMA = {
@@ -251,24 +179,20 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
 
+  const buildHealthPayload = () => ({
+    status: 'ok',
+    geminiConfigured: Boolean(getConfiguredApiKey()),
+    analysisModel: ANALYSIS_MODEL,
+    transcriptionModel: TRANSCRIPTION_MODEL,
+    runtimeEnv: process.env.NODE_ENV || 'development',
+  });
+
   app.get('/api/health', (_req, res) => {
-    res.json({
-      status: 'ok',
-      geminiConfigured: Boolean(getConfiguredApiKey()),
-      analysisModel: ANALYSIS_MODEL,
-      transcriptionModel: TRANSCRIPTION_MODEL,
-      runtimeEnv: process.env.NODE_ENV || 'development',
-    });
+    res.json(buildHealthPayload());
   });
 
   app.get('/api/config/status', (_req, res) => {
-    res.json({
-      status: 'ok',
-      geminiConfigured: Boolean(getConfiguredApiKey()),
-      analysisModel: ANALYSIS_MODEL,
-      transcriptionModel: TRANSCRIPTION_MODEL,
-      runtimeEnv: process.env.NODE_ENV || 'development',
-    });
+    res.json(buildHealthPayload());
   });
 
   app.post('/api/analyze', async (req, res) => {
@@ -285,15 +209,42 @@ async function startServer() {
       return;
     }
 
-    if (!VALID_CATEGORIES.has(category)) {
+    if (!isValidIncidentCategory(category)) {
       res.status(400).json({
         error: 'A valid incident category is required.',
       });
       return;
     }
 
-    const hasImage = Boolean(body.image?.data && body.image?.mimeType);
-    const hasAudio = Boolean(body.audio?.data && body.audio?.mimeType);
+    const hasLat = body.latitude !== null && body.latitude !== undefined;
+    const hasLng = body.longitude !== null && body.longitude !== undefined;
+    if (hasLat !== hasLng) {
+      res.status(400).json({
+        error: 'Provide both latitude and longitude, or omit both.',
+      });
+      return;
+    }
+    if (hasLat && hasLng && !isValidCoordinatePair(body.latitude, body.longitude)) {
+      res.status(400).json({
+        error: 'Coordinates must be finite numbers within latitude [-90, 90] and longitude [-180, 180].',
+      });
+      return;
+    }
+
+    const hasImage = Boolean(
+      body.image &&
+        typeof body.image.data === 'string' &&
+        body.image.data.length > 0 &&
+        typeof body.image.mimeType === 'string' &&
+        body.image.mimeType.length > 0
+    );
+    const hasAudio = Boolean(
+      body.audio &&
+        typeof body.audio.data === 'string' &&
+        body.audio.data.length > 0 &&
+        typeof body.audio.mimeType === 'string' &&
+        body.audio.mimeType.length > 0
+    );
 
     if (!description && !hasImage && !hasAudio) {
       res.status(400).json({
@@ -334,7 +285,7 @@ async function startServer() {
       console.warn(`[analyze:${requestId}] Rejected request: GEMINI_API_KEY not configured.`);
       res.status(503).json({
         error:
-          'Gemini API key is not configured on the server. Set GEMINI_API_KEY in the server environment (Settings > Secrets in AI Studio, or Cloud Run secret env vars) to enable live analysis.',
+          'Gemini API key is not configured on the server. Set GEMINI_API_KEY in the server environment to enable live analysis.',
       });
       return;
     }
@@ -406,10 +357,7 @@ async function startServer() {
       }
 
       const coordLine =
-        typeof body.latitude === 'number' &&
-        typeof body.longitude === 'number' &&
-        Number.isFinite(body.latitude) &&
-        Number.isFinite(body.longitude)
+        hasLat && hasLng && isValidCoordinatePair(body.latitude, body.longitude)
           ? `Supplied Coordinates: ${body.latitude}, ${body.longitude}`
           : 'Supplied Coordinates: None supplied (do NOT invent coordinates)';
 
@@ -450,13 +398,14 @@ async function startServer() {
       const invokeAnalysisModel = async (
         modelName: string,
         useSchema: boolean,
+        timeoutMs: number,
         thinkingLevel?: ThinkingLevel
       ): Promise<GenerateContentResponse> => {
         return ai.models.generateContent({
           model: modelName,
           contents: { parts },
           config: {
-            abortSignal: AbortSignal.timeout(22_000),
+            abortSignal: AbortSignal.timeout(timeoutMs),
             ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
             systemInstruction,
             responseMimeType: 'application/json',
@@ -468,11 +417,22 @@ async function startServer() {
       const candidatePlans: Array<{
         model: string;
         useSchema: boolean;
+        timeoutMs: number;
         thinkingLevel?: ThinkingLevel;
       }> = [
-        { model: ANALYSIS_MODEL, useSchema: true, thinkingLevel: ThinkingLevel.LOW },
-        { model: FALLBACK_ANALYSIS_MODEL, useSchema: true, thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: FALLBACK_ANALYSIS_MODEL, useSchema: false },
+        {
+          model: ANALYSIS_MODEL,
+          useSchema: true,
+          timeoutMs: 25_000,
+          thinkingLevel: ThinkingLevel.LOW,
+        },
+        {
+          model: FALLBACK_ANALYSIS_MODEL,
+          useSchema: true,
+          timeoutMs: 15_000,
+          thinkingLevel: ThinkingLevel.MINIMAL,
+        },
+        { model: FALLBACK_ANALYSIS_MODEL, useSchema: false, timeoutMs: 15_000 },
       ];
 
       let modelUsed = ANALYSIS_MODEL;
@@ -486,7 +446,7 @@ async function startServer() {
         try {
           const response = await callWithRetry(
             `${plan.model}${plan.useSchema ? ':schema' : ':json'}`,
-            () => invokeAnalysisModel(plan.model, plan.useSchema, plan.thinkingLevel),
+            () => invokeAnalysisModel(plan.model, plan.useSchema, plan.timeoutMs, plan.thinkingLevel),
             i === 0 ? 2 : 1
           );
 
@@ -524,10 +484,10 @@ async function startServer() {
           );
         } catch (err) {
           lastOutcomeError = err;
-          if (!shouldFailoverToSecondaryModel(err) && i === 0) {
-            // If primary failed with a non-transient error (e.g. 400/403), only continue if schema caused a 400
-            const summary = extractGeminiErrorSummary(err);
-            if (summary.status !== 400) {
+          if (!shouldFailoverToSecondaryModel(err)) {
+            const allowSchemaFallback =
+              plan.useSchema && shouldRetryWithoutSchemaOnPrimary400(err);
+            if (!allowSchemaFallback) {
               throw err;
             }
           }
@@ -559,41 +519,8 @@ async function startServer() {
       const summary = extractGeminiErrorSummary(err);
       console.error(`[analyze:${requestId}] Gemini analysis failed`, JSON.stringify(summary));
 
-      if (
-        summary.name === 'TimeoutError' ||
-        summary.name === 'AbortError' ||
-        summary.message.toLowerCase().includes('aborted') ||
-        summary.message.toLowerCase().includes('timeout')
-      ) {
-        res.status(504).json({
-          error: 'Gemini analysis timed out waiting for the model. Please try again in a moment.',
-        });
-        return;
-      }
-      if (
-        summary.status === 403 ||
-        summary.message.includes('API_KEY_INVALID') ||
-        summary.message.includes('PERMISSION_DENIED')
-      ) {
-        res.status(403).json({
-          error:
-            'Gemini API authentication failed. Check GEMINI_API_KEY configuration in Settings > Secrets.',
-        });
-        return;
-      }
-      if (summary.status === 429 || summary.message.includes('RESOURCE_EXHAUSTED')) {
-        res.status(429).json({
-          error: 'Gemini API quota limit reached. Please retry shortly or check quota limits.',
-        });
-        return;
-      }
-      if (summary.status === 503 || summary.message.includes('UNAVAILABLE')) {
-        res.status(503).json({
-          error: `Gemini service is temporarily busy: ${summary.message}`,
-        });
-        return;
-      }
-      res.status(500).json({ error: `Analysis failed: ${summary.message}` });
+      const mapped = mapGeminiErrorToHttpResponse(err);
+      res.status(mapped.statusCode).json({ error: mapped.error });
     }
   });
 

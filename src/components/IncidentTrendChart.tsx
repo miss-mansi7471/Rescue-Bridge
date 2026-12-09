@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { TrendBucket } from '../utils/incidentLogic';
 
 interface IncidentTrendChartProps {
@@ -17,41 +17,53 @@ export function IncidentTrendChart({ data }: IncidentTrendChartProps) {
   const innerW = width - padLeft - padRight;
   const innerH = height - padTop - padBottom;
 
+  const { stepX, pointsTotal, pointsCrit, totalLinePath, critLinePath, areaPath } = useMemo(() => {
+    const computedMax = Math.max(2, ...data.map((d) => d.total));
+    const computedStepX = data.length > 1 ? innerW / (data.length - 1) : innerW;
+
+    const pTotal = data.map((d, i) => ({
+      x: padLeft + i * computedStepX,
+      y: padTop + innerH - (d.total / computedMax) * innerH,
+      d,
+    }));
+
+    const pCrit = data.map((d, i) => ({
+      x: padLeft + i * computedStepX,
+      y: padTop + innerH - (d.criticalHigh / computedMax) * innerH,
+      d,
+    }));
+
+    const buildSmoothPath = (pts: Array<{ x: number; y: number }>) => {
+      if (pts.length === 0) return '';
+      if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
+      let path = `M ${pts[0].x} ${pts[0].y}`;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[i];
+        const p1 = pts[i + 1];
+        const mx = (p0.x + p1.x) / 2;
+        path += ` C ${mx} ${p0.y}, ${mx} ${p1.y}, ${p1.x} ${p1.y}`;
+      }
+      return path;
+    };
+
+    const tPath = buildSmoothPath(pTotal);
+    const cPath = buildSmoothPath(pCrit);
+    const aPath =
+      pTotal.length > 0
+        ? `${tPath} L ${pTotal[pTotal.length - 1].x} ${padTop + innerH} L ${pTotal[0].x} ${padTop + innerH} Z`
+        : '';
+
+    return {
+      stepX: computedStepX,
+      pointsTotal: pTotal,
+      pointsCrit: pCrit,
+      totalLinePath: tPath,
+      critLinePath: cPath,
+      areaPath: aPath,
+    };
+  }, [data, innerW, innerH]);
+
   const maxVal = Math.max(2, ...data.map((d) => d.total));
-  const stepX = data.length > 1 ? innerW / (data.length - 1) : innerW;
-
-  const pointsTotal = data.map((d, i) => ({
-    x: padLeft + i * stepX,
-    y: padTop + innerH - (d.total / maxVal) * innerH,
-    d,
-  }));
-
-  const pointsCrit = data.map((d, i) => ({
-    x: padLeft + i * stepX,
-    y: padTop + innerH - (d.criticalHigh / maxVal) * innerH,
-    d,
-  }));
-
-  const buildSmoothPath = (pts: Array<{ x: number; y: number }>) => {
-    if (pts.length === 0) return '';
-    if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
-    let path = `M ${pts[0].x} ${pts[0].y}`;
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = pts[i];
-      const p1 = pts[i + 1];
-      const mx = (p0.x + p1.x) / 2;
-      path += ` C ${mx} ${p0.y}, ${mx} ${p1.y}, ${p1.x} ${p1.y}`;
-    }
-    return path;
-  };
-
-  const totalLinePath = buildSmoothPath(pointsTotal);
-  const critLinePath = buildSmoothPath(pointsCrit);
-  const areaPath =
-    pointsTotal.length > 0
-      ? `${totalLinePath} L ${pointsTotal[pointsTotal.length - 1].x} ${padTop + innerH} L ${pointsTotal[0].x} ${padTop + innerH} Z`
-      : '';
-
   const hovered = hoveredIdx !== null ? pointsTotal[hoveredIdx] : null;
 
   return (
@@ -121,7 +133,7 @@ export function IncidentTrendChart({ data }: IncidentTrendChartProps) {
         {pointsTotal.map((pt, i) => {
           const isHovered = hoveredIdx === i;
           return (
-            <g key={pt.d.label}>
+            <g key={`${pt.d.label}-${i}`}>
               {isHovered && (
                 <line
                   x1={pt.x}

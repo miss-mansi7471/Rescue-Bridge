@@ -103,6 +103,8 @@ export function IncidentsView({
   const [editError, setEditError] = useState<string | null>(null);
   const [editSavedNotice, setEditSavedNotice] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -153,6 +155,7 @@ export function IncidentsView({
     }
 
     setEditError(null);
+    setIsSavingEdit(true);
     try {
       await onUpdateIncident(selectedIncident.id, {
         title: editTitle.trim(),
@@ -170,6 +173,8 @@ export function IncidentsView({
       setEditSavedNotice('Record updated.');
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Failed to update record.');
+    } finally {
+      setIsSavingEdit(false);
     }
   };
 
@@ -808,10 +813,11 @@ export function IncidentsView({
                   <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#efeafa]">
                     <button
                       type="button"
+                      disabled={isSavingEdit || isDeleting}
                       onClick={handleSaveEdits}
-                      className="px-4 py-2 rounded-lg bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-xs font-semibold transition-colors"
+                      className="px-4 py-2 rounded-lg bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-xs font-semibold disabled:opacity-60 transition-colors"
                     >
-                      Save Changes
+                      {isSavingEdit ? 'Saving...' : 'Save Changes'}
                     </button>
 
                     {!selectedIncident.isDemo && (
@@ -820,18 +826,32 @@ export function IncidentsView({
                           <>
                             <button
                               type="button"
+                              disabled={isDeleting}
                               onClick={async () => {
-                                await onDeleteIncident(selectedIncident.id);
-                                setDrawerOpen(false);
+                                setEditError(null);
+                                setIsDeleting(true);
+                                try {
+                                  await onDeleteIncident(selectedIncident.id);
+                                  setDrawerOpen(false);
+                                } catch (err) {
+                                  setEditError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to delete record.'
+                                  );
+                                } finally {
+                                  setIsDeleting(false);
+                                }
                               }}
-                              className="px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800"
+                              className="px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-60"
                             >
-                              Confirm Delete
+                              {isDeleting ? 'Deleting...' : 'Confirm Delete'}
                             </button>
                             <button
                               type="button"
+                              disabled={isDeleting}
                               onClick={() => setConfirmDeleteId(null)}
-                              className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs text-slate-700"
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs text-slate-700 disabled:opacity-60"
                             >
                               Cancel
                             </button>

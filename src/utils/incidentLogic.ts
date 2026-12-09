@@ -4,6 +4,7 @@ import type {
   IncidentPriority,
   IncidentRecord,
   IncidentStatus,
+  UserPreferences,
 } from '../types/incident';
 
 export const INCIDENT_CATEGORIES: IncidentCategory[] = [
@@ -25,6 +26,55 @@ export const INCIDENT_STATUSES: IncidentStatus[] = [
   'Monitoring',
   'Resolved',
 ];
+
+const VALID_CATEGORY_SET: ReadonlySet<string> = new Set(INCIDENT_CATEGORIES);
+const VALID_PRIORITY_SET: ReadonlySet<string> = new Set(INCIDENT_PRIORITIES);
+const VALID_STATUS_SET: ReadonlySet<string> = new Set(INCIDENT_STATUSES);
+const FIRESTORE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+export function isValidIncidentCategory(val: unknown): val is IncidentCategory {
+  return typeof val === 'string' && VALID_CATEGORY_SET.has(val);
+}
+
+export function isValidIncidentPriority(val: unknown): val is IncidentPriority {
+  return typeof val === 'string' && VALID_PRIORITY_SET.has(val);
+}
+
+export function isValidIncidentStatus(val: unknown): val is IncidentStatus {
+  return typeof val === 'string' && VALID_STATUS_SET.has(val);
+}
+
+export function isValidFirestoreId(id: unknown, minLen = 1, maxLen = 128): id is string {
+  return (
+    typeof id === 'string' &&
+    id.length >= minLen &&
+    id.length <= maxLen &&
+    FIRESTORE_ID_PATTERN.test(id)
+  );
+}
+
+export function isValidLatitude(lat: unknown): lat is number {
+  return typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90;
+}
+
+export function isValidLongitude(lng: unknown): lng is number {
+  return typeof lng === 'number' && Number.isFinite(lng) && lng >= -180 && lng <= 180;
+}
+
+export function isValidCoordinatePair(lat: unknown, lng: unknown): boolean {
+  return isValidLatitude(lat) && isValidLongitude(lng);
+}
+
+export function parseTimestampMs(isoString: unknown): number {
+  if (typeof isoString === 'number') {
+    return Number.isFinite(isoString) ? isoString : Number.NaN;
+  }
+  if (typeof isoString !== 'string') return Number.NaN;
+  const trimmed = isoString.trim();
+  if (!trimmed) return Number.NaN;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : Number.NaN;
+}
 
 export interface PriorityRuleSpec {
   level: IncidentPriority;
@@ -183,12 +233,13 @@ export function validateReportInput(input: ReportValidationInput): {
   }
 
   if (!loc || loc.length < 2) {
-    errors.locationText = 'Location description is required (e.g., cross-streets, neighborhood, or facility).';
+    errors.locationText =
+      'Location description is required (e.g., cross-streets, neighborhood, or facility).';
   } else if (loc.length > 300) {
     errors.locationText = 'Location description must not exceed 300 characters.';
   }
 
-  if (!INCIDENT_CATEGORIES.includes(input.category as IncidentCategory)) {
+  if (!isValidIncidentCategory(input.category)) {
     errors.category = 'Select a valid incident category.';
   }
 
@@ -249,13 +300,7 @@ export function computeDashboardMetrics(incidents: IncidentRecord[]): DashboardM
     else if (inc.status === 'Monitoring') monitoring++;
     else resolved++;
 
-    if (
-      inc.hasCoordinates &&
-      typeof inc.latitude === 'number' &&
-      typeof inc.longitude === 'number' &&
-      Number.isFinite(inc.latitude) &&
-      Number.isFinite(inc.longitude)
-    ) {
+    if (inc.hasCoordinates && isValidCoordinatePair(inc.latitude, inc.longitude)) {
       withCoordinates++;
     }
 
@@ -296,65 +341,104 @@ export interface IncidentFilterOptions {
   source: 'all' | 'demo' | 'saved';
 }
 
+function sortIncidentsNewestFirst(incidents: IncidentRecord[]): IncidentRecord[] {
+  const keyed = incidents.map((inc) => {
+    const rawTs = parseTimestampMs(inc.updatedAt);
+    return {
+      inc,
+      ts: Number.isFinite(rawTs) ? rawTs : 0,
+    };
+  });
+  keyed.sort((a, b) => b.ts - a.ts);
+  return keyed.map((entry) => entry.inc);
+}
+
+export function getRecentIncidents(incidents: IncidentRecord[], limitCount = 5): IncidentRecord[] {
+  const safeLimit = Math.max(0, Math.floor(limitCount));
+  if (safeLimit === 0 || incidents.length === 0) return [];
+  return sortIncidentsNewestFirst(incidents).slice(0, safeLimit);
+}
+
 export function filterAndSortIncidents(
   incidents: IncidentRecord[],
   filters: IncidentFilterOptions
 ): IncidentRecord[] {
   const q = filters.search.trim().toLowerCase();
 
-  return incidents
-    .filter((inc) => {
-      if (filters.source === 'demo' && !inc.isDemo) return false;
-      if (filters.source === 'saved' && inc.isDemo) return false;
-      if (filters.priority !== 'All' && inc.priority !== filters.priority) return false;
-      if (filters.status !== 'All' && inc.status !== filters.status) return false;
-      if (filters.category !== 'All' && inc.category !== filters.category) return false;
+  const matched = incidents.filter((inc) => {
+    if (filters.source === 'demo' && !inc.isDemo) return false;
+    if (filters.source === 'saved' && inc.isDemo) return false;
+    if (filters.priority !== 'All' && inc.priority !== filters.priority) return false;
+    if (filters.status !== 'All' && inc.status !== filters.status) return false;
+    if (filters.category !== 'All' && inc.category !== filters.category) return false;
 
-      if (q) {
-        const haystack = [
-          inc.id,
-          inc.title,
-          inc.summary,
-          inc.description,
-          inc.locationText,
-          inc.incidentType,
-          inc.category,
-          inc.coordinatorNotes,
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
+    if (q) {
+      const fields = [
+        inc.id,
+        inc.title,
+        inc.summary,
+        inc.description,
+        inc.locationText,
+        inc.incidentType,
+        inc.category,
+        inc.coordinatorNotes,
+      ];
+      const matchesQuery = fields.some((field) => field.toLowerCase().includes(q));
+      if (!matchesQuery) return false;
+    }
 
-      return true;
-    })
-    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    return true;
+  });
+
+  return sortIncidentsNewestFirst(matched);
+}
+
+export function isMapVisibleIncident(inc: IncidentRecord): boolean {
+  return inc.hasCoordinates === true && isValidCoordinatePair(inc.latitude, inc.longitude);
 }
 
 export function getMapVisibleIncidents(incidents: IncidentRecord[]): IncidentRecord[] {
-  return incidents.filter(
-    (inc) =>
-      inc.hasCoordinates === true &&
-      typeof inc.latitude === 'number' &&
-      typeof inc.longitude === 'number' &&
-      Number.isFinite(inc.latitude) &&
-      Number.isFinite(inc.longitude) &&
-      inc.latitude >= -90 &&
-      inc.latitude <= 90 &&
-      inc.longitude >= -180 &&
-      inc.longitude <= 180
-  );
+  return incidents.filter(isMapVisibleIncident);
 }
 
-function clampString(val: string | undefined, maxLen: number, fallback = ''): string {
-  const cleaned = (val ?? fallback).trim();
+export function partitionMapIncidents(incidents: IncidentRecord[]): {
+  mapped: IncidentRecord[];
+  unmapped: IncidentRecord[];
+} {
+  const mapped: IncidentRecord[] = [];
+  const unmapped: IncidentRecord[] = [];
+  for (const inc of incidents) {
+    if (isMapVisibleIncident(inc)) {
+      mapped.push(inc);
+    } else {
+      unmapped.push(inc);
+    }
+  }
+  return { mapped, unmapped };
+}
+
+function clampString(val: unknown, maxLen: number, fallback = ''): string {
+  const base = typeof val === 'string' ? val : fallback;
+  const cleaned = base.trim() || fallback.trim();
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
-function clampStringList(arr: string[] | undefined, maxItems: number, maxItemLen = 300): string[] {
+function ensureRuleString(
+  val: unknown,
+  minLen: number,
+  maxLen: number,
+  fallback: string
+): string {
+  const candidate = clampString(val, maxLen, fallback);
+  if (candidate.length >= minLen) return candidate;
+  const paddedFallback = fallback.trim();
+  return paddedFallback.length > maxLen ? paddedFallback.slice(0, maxLen) : paddedFallback;
+}
+
+function clampStringList(arr: unknown, maxItems: number, maxItemLen = 300): string[] {
   if (!Array.isArray(arr)) return [];
   return arr
-    .map((item) => String(item).trim())
+    .map((item) => (typeof item === 'string' ? item : String(item ?? '')).trim())
     .filter((item) => item.length > 0)
     .slice(0, maxItems)
     .map((item) => (item.length > maxItemLen ? item.slice(0, maxItemLen) : item));
@@ -383,25 +467,31 @@ export function buildIncidentRecordFromAnalysis(params: {
   return {
     id: createIncidentId('INC'),
     ownerId: params.ownerId,
-    title: clampString(params.analysis.title, 160, 'Submitted Emergency Report'),
-    description: clampString(params.description || '[Media-only submission]', 5000),
-    category: params.category,
-    priority: INCIDENT_PRIORITIES.includes(params.analysis.priority)
+    title: ensureRuleString(params.analysis.title, 3, 160, 'Submitted Emergency Report'),
+    description: ensureRuleString(params.description, 5, 5000, '[Media-only submission]'),
+    category: isValidIncidentCategory(params.category) ? params.category : 'Other',
+    priority: isValidIncidentPriority(params.analysis.priority)
       ? params.analysis.priority
       : 'Medium',
-    priorityExplanation: clampString(
+    priorityExplanation: ensureRuleString(
       params.analysis.priorityExplanation,
+      5,
       1200,
       'Assigned based on available report details.'
     ),
     status: 'Under Review',
-    locationText: clampString(params.locationText, 300),
+    locationText: ensureRuleString(params.locationText, 2, 300, 'Unspecified location'),
     hasCoordinates: coords.hasCoordinates,
     ...(coords.hasCoordinates && coords.latitude !== undefined && coords.longitude !== undefined
       ? { latitude: coords.latitude, longitude: coords.longitude }
       : {}),
-    incidentType: clampString(params.analysis.incidentType, 140, params.category),
-    summary: clampString(params.analysis.summary, 2000),
+    incidentType: ensureRuleString(params.analysis.incidentType, 2, 140, params.category),
+    summary: ensureRuleString(
+      params.analysis.summary,
+      5,
+      2000,
+      params.description || 'Submitted media report.'
+    ),
     potentialHazards: clampStringList(params.analysis.potentialHazards, 12),
     availableEvidence: clampStringList(params.analysis.availableEvidence, 12),
     missingInformation: clampStringList(params.analysis.missingInformation, 12),
@@ -421,23 +511,71 @@ export function buildIncidentRecordFromAnalysis(params: {
 }
 
 export function sanitizeFirestorePayload(record: IncidentRecord, ownerId: string) {
+  const cleanOwnerId = typeof ownerId === 'string' ? ownerId.trim() : '';
+  if (!isValidFirestoreId(cleanOwnerId, 1, 128)) {
+    throw new Error('Invalid owner ID for Firestore persistence.');
+  }
+
+  const cleanId = typeof record.id === 'string' ? record.id.trim() : '';
+  if (!isValidFirestoreId(cleanId, 3, 64)) {
+    throw new Error('Invalid incident ID for Firestore persistence.');
+  }
+
+  if (!isValidIncidentCategory(record.category)) {
+    throw new Error('Invalid incident category for Firestore persistence.');
+  }
+
+  if (!isValidIncidentPriority(record.priority)) {
+    throw new Error('Invalid incident priority for Firestore persistence.');
+  }
+
+  if (!isValidIncidentStatus(record.status)) {
+    throw new Error('Invalid incident status for Firestore persistence.');
+  }
+
+  let hasCoords = false;
+  let latitude: number | undefined;
+  let longitude: number | undefined;
+
+  if (record.hasCoordinates) {
+    if (!isValidCoordinatePair(record.latitude, record.longitude)) {
+      throw new Error(
+        'Coordinates must be finite numbers within latitude [-90, 90] and longitude [-180, 180].'
+      );
+    }
+    hasCoords = true;
+    latitude = Number((record.latitude as number).toFixed(6));
+    longitude = Number((record.longitude as number).toFixed(6));
+  } else if (record.latitude !== undefined || record.longitude !== undefined) {
+    // Strip stale or invalid coordinate fields whenever hasCoordinates is false
+    if (
+      (record.latitude !== undefined && !isValidLatitude(record.latitude)) ||
+      (record.longitude !== undefined && !isValidLongitude(record.longitude))
+    ) {
+      throw new Error('Supplied coordinates are malformed or out of geographic range.');
+    }
+  }
+
+  const cleanDescription = ensureRuleString(record.description, 5, 5000, 'No description provided');
+
   const base: Record<string, unknown> = {
-    id: clampString(record.id, 64),
-    ownerId: clampString(ownerId, 128),
-    title: clampString(record.title, 160, 'Untitled Incident'),
-    description: clampString(record.description, 5000, 'No description provided'),
+    id: cleanId,
+    ownerId: cleanOwnerId,
+    title: ensureRuleString(record.title, 3, 160, 'Untitled Incident'),
+    description: cleanDescription,
     category: record.category,
     priority: record.priority,
-    priorityExplanation: clampString(record.priorityExplanation, 1200, 'Priority pending review'),
-    status: record.status,
-    locationText: clampString(record.locationText, 300, 'Unspecified location'),
-    hasCoordinates: Boolean(
-      record.hasCoordinates &&
-        typeof record.latitude === 'number' &&
-        typeof record.longitude === 'number'
+    priorityExplanation: ensureRuleString(
+      record.priorityExplanation,
+      5,
+      1200,
+      'Priority pending review'
     ),
-    incidentType: clampString(record.incidentType, 140, record.category),
-    summary: clampString(record.summary, 2000, record.description),
+    status: record.status,
+    locationText: ensureRuleString(record.locationText, 2, 300, 'Unspecified location'),
+    hasCoordinates: hasCoords,
+    incidentType: ensureRuleString(record.incidentType, 2, 140, record.category),
+    summary: ensureRuleString(record.summary, 5, 2000, cleanDescription),
     potentialHazards: clampStringList(record.potentialHazards, 12),
     availableEvidence: clampStringList(record.availableEvidence, 12),
     missingInformation: clampStringList(record.missingInformation, 12),
@@ -449,16 +587,179 @@ export function sanitizeFirestorePayload(record: IncidentRecord, ownerId: string
     isDemo: false,
   };
 
-  if (base.hasCoordinates) {
-    base.latitude = record.latitude;
-    base.longitude = record.longitude;
+  if (hasCoords && latitude !== undefined && longitude !== undefined) {
+    base.latitude = latitude;
+    base.longitude = longitude;
   }
 
-  if (record.audioTranscript !== undefined && record.audioTranscript.trim().length > 0) {
+  if (typeof record.audioTranscript === 'string' && record.audioTranscript.trim().length > 0) {
     base.audioTranscript = clampString(record.audioTranscript, 4000);
   }
 
   return base;
+}
+
+export type EditableIncidentFields = Partial<
+  Pick<
+    IncidentRecord,
+    | 'title'
+    | 'description'
+    | 'category'
+    | 'locationText'
+    | 'hasCoordinates'
+    | 'latitude'
+    | 'longitude'
+    | 'coordinatorNotes'
+    | 'status'
+    | 'priority'
+    | 'priorityExplanation'
+  >
+>;
+
+export function sanitizeFirestoreUpdatePayload(
+  incidentId: string,
+  updates: EditableIncidentFields
+): Record<string, unknown> {
+  const cleanId = typeof incidentId === 'string' ? incidentId.trim() : '';
+  if (!isValidFirestoreId(cleanId, 3, 64)) {
+    throw new Error('Invalid incident ID for update.');
+  }
+
+  const out: Record<string, unknown> = {};
+
+  if (updates.title !== undefined) {
+    const trimmed = updates.title.trim();
+    if (trimmed.length < 3) {
+      throw new Error('Headline must be at least 3 characters.');
+    }
+    out.title = clampString(trimmed, 160);
+  }
+
+  if (updates.description !== undefined) {
+    const trimmed = updates.description.trim();
+    if (trimmed.length < 5) {
+      throw new Error('Description must be at least 5 characters.');
+    }
+    out.description = clampString(trimmed, 5000);
+  }
+
+  if (updates.category !== undefined) {
+    if (!isValidIncidentCategory(updates.category)) {
+      throw new Error('Invalid incident category.');
+    }
+    out.category = updates.category;
+  }
+
+  if (updates.priority !== undefined) {
+    if (!isValidIncidentPriority(updates.priority)) {
+      throw new Error('Invalid incident priority.');
+    }
+    out.priority = updates.priority;
+  }
+
+  if (updates.status !== undefined) {
+    if (!isValidIncidentStatus(updates.status)) {
+      throw new Error('Invalid incident status.');
+    }
+    out.status = updates.status;
+  }
+
+  if (updates.priorityExplanation !== undefined) {
+    const trimmed = updates.priorityExplanation.trim();
+    if (trimmed.length < 5) {
+      throw new Error('Priority rationale must be at least 5 characters.');
+    }
+    out.priorityExplanation = clampString(trimmed, 1200);
+  }
+
+  if (updates.locationText !== undefined) {
+    const trimmed = updates.locationText.trim();
+    if (trimmed.length < 2) {
+      throw new Error('Location must be at least 2 characters.');
+    }
+    out.locationText = clampString(trimmed, 300);
+  }
+
+  if (updates.coordinatorNotes !== undefined) {
+    out.coordinatorNotes = clampString(updates.coordinatorNotes, 3000, '');
+  }
+
+  if (updates.hasCoordinates === false) {
+    out.hasCoordinates = false;
+  } else if (
+    updates.hasCoordinates === true ||
+    updates.latitude !== undefined ||
+    updates.longitude !== undefined
+  ) {
+    if (!isValidCoordinatePair(updates.latitude, updates.longitude)) {
+      throw new Error(
+        'Both latitude [-90, 90] and longitude [-180, 180] must be valid finite numbers.'
+      );
+    }
+    out.hasCoordinates = true;
+    out.latitude = Number((updates.latitude as number).toFixed(6));
+    out.longitude = Number((updates.longitude as number).toFixed(6));
+  }
+
+  return out;
+}
+
+export function sanitizeUserPreferencesInput(prefs: UserPreferences): UserPreferences {
+  return {
+    displayName: ensureRuleString(prefs.displayName, 1, 100, 'Coordinator'),
+    defaultRegion: ensureRuleString(prefs.defaultRegion, 1, 80, 'United States'),
+    showDemoData: Boolean(prefs.showDemoData),
+    highlightUncertainties: Boolean(prefs.highlightUncertainties),
+  };
+}
+
+export function normalizeFirestoreIncidentDoc(
+  docId: string,
+  data: Record<string, unknown>,
+  fallbackUid: string,
+  formatTimestamp: (val: unknown) => string = (val) => {
+    const ms = parseTimestampMs(val);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date().toISOString();
+  }
+): IncidentRecord {
+  const validCoords = Boolean(
+    data.hasCoordinates === true && isValidCoordinatePair(data.latitude, data.longitude)
+  );
+
+  return {
+    id: isValidFirestoreId(data.id, 3, 64) ? data.id : docId,
+    ownerId: isValidFirestoreId(data.ownerId, 1, 128) ? data.ownerId : fallbackUid,
+    title: clampString(data.title, 160, 'Untitled Incident'),
+    description: clampString(data.description, 5000, ''),
+    category: isValidIncidentCategory(data.category) ? data.category : 'Other',
+    priority: isValidIncidentPriority(data.priority) ? data.priority : 'Medium',
+    priorityExplanation: clampString(data.priorityExplanation, 1200, ''),
+    status: isValidIncidentStatus(data.status) ? data.status : 'Under Review',
+    locationText: clampString(data.locationText, 300, 'Unspecified location'),
+    hasCoordinates: validCoords,
+    ...(validCoords
+      ? {
+          latitude: Number((data.latitude as number).toFixed(6)),
+          longitude: Number((data.longitude as number).toFixed(6)),
+        }
+      : {}),
+    incidentType: clampString(data.incidentType, 140, 'Reported Incident'),
+    summary: clampString(data.summary, 2000, ''),
+    potentialHazards: clampStringList(data.potentialHazards, 12),
+    availableEvidence: clampStringList(data.availableEvidence, 12),
+    missingInformation: clampStringList(data.missingInformation, 12),
+    uncertainties: clampStringList(data.uncertainties, 12),
+    recommendedActions: clampStringList(data.recommendedActions, 15),
+    officialResources: clampStringList(data.officialResources, 10),
+    coordinatorNotes: clampString(data.coordinatorNotes, 3000, ''),
+    ...(typeof data.audioTranscript === 'string' && data.audioTranscript.trim().length > 0
+      ? { audioTranscript: clampString(data.audioTranscript, 4000) }
+      : {}),
+    hasImageAttachment: Boolean(data.hasImageAttachment),
+    isDemo: false,
+    createdAt: formatTimestamp(data.createdAt),
+    updatedAt: formatTimestamp(data.updatedAt),
+  };
 }
 
 export interface TrendBucket {
@@ -482,13 +783,13 @@ export function buildIncidentTrendSeries(
     }));
   }
 
-  const parsed = incidents
-    .map((inc) => ({
-      inc,
-      ts: new Date(inc.createdAt || inc.updatedAt).getTime(),
-    }))
-    .filter((item) => Number.isFinite(item.ts))
-    .sort((a, b) => a.ts - b.ts);
+  const parsed: Array<{ inc: IncidentRecord; ts: number }> = [];
+  for (const inc of incidents) {
+    const ts = parseTimestampMs(inc.createdAt || inc.updatedAt);
+    if (Number.isFinite(ts)) {
+      parsed.push({ inc, ts });
+    }
+  }
 
   if (parsed.length === 0) {
     return Array.from({ length: safeBuckets }, (_, idx) => ({
@@ -498,6 +799,8 @@ export function buildIncidentTrendSeries(
       resolved: 0,
     }));
   }
+
+  parsed.sort((a, b) => a.ts - b.ts);
 
   const minTs = parsed[0].ts;
   const maxTs = parsed[parsed.length - 1].ts;
@@ -566,14 +869,20 @@ export function splitRecommendedActions(actions: string[]): SplitActionsResult {
 }
 
 export function formatCompactDate(isoString: string): string {
-  const dt = new Date(isoString);
-  if (Number.isNaN(dt.getTime())) return 'Unknown';
-  return dt.toLocaleDateString(undefined, {
+  const ms = parseTimestampMs(isoString);
+  if (!Number.isFinite(ms)) return 'Unknown';
+  return new Date(ms).toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+export function formatFullDate(isoString: string): string {
+  const ms = parseTimestampMs(isoString);
+  if (!Number.isFinite(ms)) return 'Unknown';
+  return new Date(ms).toLocaleString();
 }
 
 function extractFirstBalancedJsonObject(raw: string): string | null {

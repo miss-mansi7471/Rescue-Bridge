@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
@@ -92,6 +92,24 @@ export function SmartReportView({
   const [isSaving, setIsSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
+  const ephemeralUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeUrlIfEphemeral = (url: string | undefined) => {
+    if (url && ephemeralUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      ephemeralUrlsRef.current.delete(url);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      for (const url of ephemeralUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      ephemeralUrlsRef.current.clear();
+    };
+  }, []);
+
   const handleApplyPreset = (presetId: string) => {
     const preset = SAMPLE_REPORT_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
@@ -108,6 +126,8 @@ export function SmartReportView({
   };
 
   const handleResetForm = () => {
+    revokeUrlIfEphemeral(imageFile?.previewUrl);
+    revokeUrlIfEphemeral(audioFile?.previewUrl);
     setStep(1);
     setDescription('');
     setLocationText('');
@@ -136,6 +156,8 @@ export function SmartReportView({
     try {
       const base64Data = await readFileAsBase64(file);
       const previewUrl = URL.createObjectURL(file);
+      revokeUrlIfEphemeral(imageFile?.previewUrl);
+      ephemeralUrlsRef.current.add(previewUrl);
       setImageFile({
         name: file.name,
         mimeType: file.type || 'image/jpeg',
@@ -169,6 +191,8 @@ export function SmartReportView({
     try {
       const base64Data = await readFileAsBase64(file);
       const previewUrl = URL.createObjectURL(file);
+      revokeUrlIfEphemeral(audioFile?.previewUrl);
+      ephemeralUrlsRef.current.add(previewUrl);
       setAudioFile({
         name: file.name,
         mimeType: file.type || 'audio/mpeg',
@@ -324,6 +348,10 @@ export function SmartReportView({
       });
 
       await onSaveIncident(record);
+      // Keep locally saved photo preview URL live while the workspace stays open
+      if (imageFile?.previewUrl) {
+        ephemeralUrlsRef.current.delete(imageFile.previewUrl);
+      }
       setSavedRecord(record);
       setSaveMessage(`Saved as ${record.id}`);
     } catch (err) {
@@ -602,7 +630,10 @@ export function SmartReportView({
                       />
                       <button
                         type="button"
-                        onClick={() => setImageFile(null)}
+                        onClick={() => {
+                          revokeUrlIfEphemeral(imageFile.previewUrl);
+                          setImageFile(null);
+                        }}
                         aria-label="Remove photo"
                         className="absolute top-1.5 right-1.5 p-1 rounded-md bg-[#131b3a]/85 text-white hover:bg-[#131b3a]"
                       >
@@ -637,7 +668,10 @@ export function SmartReportView({
                         <span className="truncate font-medium">{audioFile.name}</span>
                         <button
                           type="button"
-                          onClick={() => setAudioFile(null)}
+                          onClick={() => {
+                            revokeUrlIfEphemeral(audioFile.previewUrl);
+                            setAudioFile(null);
+                          }}
                           aria-label="Remove audio"
                           className="text-rose-700 hover:text-rose-900"
                         >

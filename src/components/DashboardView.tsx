@@ -14,6 +14,7 @@ import {
   buildIncidentTrendSeries,
   computeDashboardMetrics,
   formatCompactDate,
+  getRecentIncidents,
 } from '../utils/incidentLogic';
 import { PriorityBadge, StatusIndicator } from './PriorityTag';
 import { IncidentMap } from './IncidentMap';
@@ -40,13 +41,7 @@ export function DashboardView({
   const metrics = useMemo(() => computeDashboardMetrics(incidents), [incidents]);
   const trendData = useMemo(() => buildIncidentTrendSeries(incidents, 6), [incidents]);
 
-  const recentIncidents = useMemo(
-    () =>
-      [...incidents]
-        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-        .slice(0, 5),
-    [incidents]
-  );
+  const recentIncidents = useMemo(() => getRecentIncidents(incidents, 5), [incidents]);
 
   const kpiCards = [
     {

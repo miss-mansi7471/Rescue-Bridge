@@ -4,6 +4,7 @@ import {
   FileText,
   LayoutDashboard,
   ListFilter,
+  Loader2,
   LogIn,
   Map,
   Menu,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   auth,
+  authPersistenceReady,
   createFirestoreIncident,
   deleteFirestoreIncident,
   loadOrCreateUserPreferences,
@@ -25,6 +27,7 @@ import {
   subscribeUserIncidents,
   updateFirestoreIncident,
 } from './lib/firebase';
+import { formatFirebaseAuthError, isAuthPopupCancelled } from './utils/authErrors';
 import type {
   AppView,
   IncidentRecord,
@@ -57,8 +60,17 @@ function loadJsonStorage<T>(key: string, fallback: T): T {
     const raw = localStorage.getItem(key);
     if (!raw) return fallback;
     return JSON.parse(raw) as T;
-  } catch {
+  } catch (err) {
+    console.warn(`Failed to parse stored state for ${key}:`, err);
     return fallback;
+  }
+}
+
+function saveJsonStorage(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (err) {
+    console.warn(`Failed to persist state for ${key}:`, err);
   }
 }
 
@@ -87,6 +99,7 @@ function RescueBridgeWorkspace() {
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
 
   const [cloudIncidents, setCloudIncidents] = useState<IncidentRecord[]>([]);
   const [localSavedIncidents, setLocalSavedIncidents] = useState<IncidentRecord[]>(() =>
@@ -106,11 +119,7 @@ function RescueBridgeWorkspace() {
   const [syncError, setSyncError] = useState<string | null>(null);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, JSON.stringify(sidebarCollapsed));
-    } catch {
-      // Ignore storage errors
-    }
+    saveJsonStorage(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed);
   }, [sidebarCollapsed]);
 
   const fetchServerStatus = useCallback(async () => {
@@ -120,9 +129,11 @@ function RescueBridgeWorkspace() {
       if (res.ok) {
         const data = (await res.json()) as ServerConfigStatus;
         setServerStatus(data);
+      } else {
+        console.warn(`Config status request returned HTTP ${res.status}`);
       }
-    } catch {
-      // Ignore offline transient error
+    } catch (err) {
+      console.warn('Config status check unavailable:', err);
     } finally {
       setStatusLoading(false);
     }
@@ -133,11 +144,31 @@ function RescueBridgeWorkspace() {
   }, [fetchServerStatus]);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
+    let mounted = true;
+    let unsub: (() => void) | undefined;
+
+    void authPersistenceReady.finally(() => {
+      if (!mounted) return;
+      unsub = onAuthStateChanged(
+        auth,
+        (currentUser) => {
+          setUser(currentUser);
+          setAuthReady(true);
+          if (currentUser) {
+            setSyncError(null);
+          }
+        },
+        (err) => {
+          setAuthReady(true);
+          setSyncError(formatFirebaseAuthError(err));
+        }
+      );
     });
-    return unsub;
+
+    return () => {
+      mounted = false;
+      unsub?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -175,27 +206,15 @@ function RescueBridgeWorkspace() {
   }, [authReady, user]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(LOCAL_SAVED_KEY, JSON.stringify(localSavedIncidents));
-    } catch {
-      // Ignore storage quota issues
-    }
+    saveJsonStorage(LOCAL_SAVED_KEY, localSavedIncidents);
   }, [localSavedIncidents]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(LOCAL_DEMO_EDITS_KEY, JSON.stringify(demoEdits));
-    } catch {
-      // Ignore
-    }
+    saveJsonStorage(LOCAL_DEMO_EDITS_KEY, demoEdits);
   }, [demoEdits]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(preferences));
-    } catch {
-      // Ignore
-    }
+    saveJsonStorage(LOCAL_PREFS_KEY, preferences);
   }, [preferences]);
 
   const effectiveDemoIncidents = useMemo(
@@ -280,11 +299,70 @@ function RescueBridgeWorkspace() {
     localStorage.removeItem(LOCAL_DEMO_EDITS_KEY);
   };
 
-  const navigateTo = (view: AppView, openDrawer = false) => {
+  const navigateTo = useCallback((view: AppView, openDrawer = false) => {
     setAutoOpenDrawer(openDrawer);
     setActiveView(view);
     setMobileNavOpen(false);
-  };
+  }, []);
+
+  const handleSelectAndInspectIncident = useCallback(
+    (inc: IncidentRecord) => {
+      setSelectedIncidentId(inc.id);
+      navigateTo('incidents', true);
+    },
+    [navigateTo]
+  );
+
+  const handleOpenReport = useCallback(
+    (inc: IncidentRecord) => {
+      setSelectedIncidentId(inc.id);
+      navigateTo('reports-pdf');
+    },
+    [navigateTo]
+  );
+
+  const handleSignIn = useCallback(async () => {
+    setAuthLoading(true);
+    setSyncError(null);
+    try {
+      const signedInUser = await signInWithGooglePopup();
+      setUser(signedInUser);
+      setAuthReady(true);
+    } catch (err) {
+      const message = formatFirebaseAuthError(err);
+      setSyncError(message);
+      throw err instanceof Error ? err : new Error(message);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setAuthLoading(true);
+    setSyncError(null);
+    try {
+      await signOutUser();
+      setUser(null);
+      setCloudIncidents([]);
+    } catch (err) {
+      const message = formatFirebaseAuthError(err);
+      setSyncError(message);
+      throw err instanceof Error ? err : new Error(message);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleSidebarSignIn = useCallback(async () => {
+    try {
+      await handleSignIn();
+    } catch (err) {
+      if (isAuthPopupCancelled(err)) {
+        // Message already set in syncError via handleSignIn; prevent unhandled rejection
+        return;
+      }
+    }
+  }, [handleSignIn]);
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Dashboard';
   const profileDisplayName = user?.displayName || preferences.displayName || 'Coordinator';
@@ -419,11 +497,16 @@ function RescueBridgeWorkspace() {
               {!user && (
                 <button
                   type="button"
-                  onClick={() => signInWithGooglePopup().catch(() => {})}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f3effc] hover:bg-[#ebe4fa] text-xs font-semibold text-[#5b21b6] transition-colors"
+                  disabled={authLoading}
+                  onClick={() => void handleSidebarSignIn()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f3effc] hover:bg-[#ebe4fa] disabled:opacity-60 text-xs font-semibold text-[#5b21b6] transition-colors"
                 >
-                  <LogIn className="w-3.5 h-3.5 shrink-0" />
-                  Sign In
+                  {authLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <LogIn className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  {authLoading ? 'Signing in...' : 'Sign In'}
                 </button>
               )}
             </div>
@@ -479,16 +562,42 @@ function RescueBridgeWorkspace() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-[#efeafa] flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-[#131b3a] text-white text-xs font-bold flex items-center justify-center shrink-0">
-                {profileInitials}
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold truncate">{profileDisplayName}</div>
-                <div className="text-[11px] text-slate-500">
-                  {user ? 'Firestore Sync' : 'Local Workspace'}
+            <div className="p-4 border-t border-[#efeafa] space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                {user?.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={profileDisplayName}
+                    referrerPolicy="no-referrer"
+                    className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[#e3dbf5]"
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-lg bg-[#131b3a] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                    {profileInitials}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold truncate">{profileDisplayName}</div>
+                  <div className="text-[11px] text-slate-500">
+                    {user ? 'Firestore Sync' : 'Local Workspace'}
+                  </div>
                 </div>
               </div>
+              {!user && (
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={() => void handleSidebarSignIn()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f3effc] hover:bg-[#ebe4fa] disabled:opacity-60 text-xs font-semibold text-[#5b21b6] transition-colors"
+                >
+                  {authLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <LogIn className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  {authLoading ? 'Signing in...' : 'Sign In'}
+                </button>
+              )}
             </div>
           </aside>
         </div>
@@ -539,9 +648,17 @@ function RescueBridgeWorkspace() {
           {syncError && (
             <div
               role="alert"
-              className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800"
+              className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start justify-between gap-3"
             >
-              Sync notice: {syncError}
+              <span>Sync notice: {syncError}</span>
+              <button
+                type="button"
+                onClick={() => setSyncError(null)}
+                aria-label="Dismiss notice"
+                className="p-0.5 rounded text-rose-700 hover:bg-rose-100 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -549,10 +666,7 @@ function RescueBridgeWorkspace() {
             <DashboardView
               incidents={allIncidents}
               onNavigate={navigateTo}
-              onSelectIncident={(inc) => {
-                setSelectedIncidentId(inc.id);
-                navigateTo('incidents', true);
-              }}
+              onSelectIncident={handleSelectAndInspectIncident}
             />
           )}
 
@@ -561,10 +675,7 @@ function RescueBridgeWorkspace() {
               ownerId={user?.uid ?? 'local-workspace'}
               geminiConfigured={serverStatus?.geminiConfigured ?? null}
               onSaveIncident={handleSaveNewIncident}
-              onOpenReportGenerator={(inc) => {
-                setSelectedIncidentId(inc.id);
-                navigateTo('reports-pdf');
-              }}
+              onOpenReportGenerator={handleOpenReport}
             />
           )}
 
@@ -576,24 +687,15 @@ function RescueBridgeWorkspace() {
               onSelectIncidentId={setSelectedIncidentId}
               onUpdateIncident={handleUpdateIncident}
               onDeleteIncident={handleDeleteIncident}
-              onOpenReportGenerator={(inc) => {
-                setSelectedIncidentId(inc.id);
-                navigateTo('reports-pdf');
-              }}
+              onOpenReportGenerator={handleOpenReport}
             />
           )}
 
           {activeView === 'map' && (
             <MapWorkspaceView
               incidents={allIncidents}
-              onInspectIncident={(inc) => {
-                setSelectedIncidentId(inc.id);
-                navigateTo('incidents', true);
-              }}
-              onOpenReportGenerator={(inc) => {
-                setSelectedIncidentId(inc.id);
-                navigateTo('reports-pdf');
-              }}
+              onInspectIncident={handleSelectAndInspectIncident}
+              onOpenReportGenerator={handleOpenReport}
             />
           )}
 
@@ -611,10 +713,9 @@ function RescueBridgeWorkspace() {
               statusLoading={statusLoading}
               onRefreshStatus={fetchServerStatus}
               user={user}
-              onSignIn={async () => {
-                await signInWithGooglePopup();
-              }}
-              onSignOut={signOutUser}
+              authLoading={authLoading}
+              onSignIn={handleSignIn}
+              onSignOut={handleSignOut}
               preferences={preferences}
               onUpdatePreferences={handleUpdatePreferences}
               onResetDemoWorkspace={handleResetDemoWorkspace}
